@@ -44,6 +44,13 @@ MIC = "XTKS"  # the one exchange J-Quants covers: issues listed on the Tokyo Sto
 TSE = Exchange("jquants", 1, exchange_name(MIC) or "Tokyo Stock Exchange", country("JP"), mic=MIC, acronym="TSE",
                type="exchange")
 KEY_REFUSED = "api key is invalid or expired"  # the 403's message for a key the server does not know
+# One answer's pages, and the rows kept from them, apart from the run's request budget. A page is
+# about 5 MB; one issue's history and today's listings (about 4,000 rows) each fit in one. A
+# pagination_key that comes back again stops at once (the same page). 20 pages is under the free
+# plan's 100 requests a run, so a cursor that keeps issuing new keys still stops here. 50,000
+# rows covers the directory and a long daily history with room to spare.
+MAX_PAGES = 20
+MAX_ROWS = 50_000
 # J-Quants' product categories (spec/eq-master/product-category) as the directory's listing types
 KINDS = {"011": "CS", "012": "PFD", "013": "CS", "014": "ETF", "021": "CS", "022": "CS", "023": "ETF", "024": "ADRC"}
 # A Tokyo code: four characters, a digit first (7203; 186A: letters since 2024), with J-Quants' fifth
@@ -132,19 +139,35 @@ class JQuantsClient(PublicClient):
     def rows(self, path: str, params: dict | None = None) -> list[dict]:
         """Every row of an answer, its pages followed (pagination_key: one more request each). An
         answer without a data list (a message in a 200, another shape) is an error of this request,
-        never an empty answer: an empty answer reads as no data, and the span would count as done."""
+        never an empty answer: an empty answer reads as no data, and the span would count as done.
+        A pagination_key already followed, or more pages than MAX_PAGES, or more rows than MAX_ROWS,
+        is an incomplete result (SourceError), not a short list: those ceilings are not the request
+        budget, and a partial list would be read as the span being done."""
         params = dict(params or {})
         out: list[dict] = []
+        seen: set[str] = set()
+        pages = 0
         while True:
+            if pages >= MAX_PAGES:
+                raise SourceError(0, f"J-Quants pages at {path} stopped at {MAX_PAGES}; the result is incomplete")
             answer = self.get(path, dict(params))  # its own copy each page: the request records what was sent
+            pages += 1
             data = answer.get("data") if isinstance(answer, dict) else None
             if not isinstance(data, list):
                 raise SourceError(0, f"unexpected J-Quants answer at {path}: {str(answer)[:120]}")
-            out += [r for r in data if isinstance(r, dict)]
+            fresh = [r for r in data if isinstance(r, dict)]
+            if len(out) + len(fresh) > MAX_ROWS:
+                raise SourceError(0, f"J-Quants rows at {path} stopped at {MAX_ROWS}; the result is incomplete")
+            out += fresh
             key = answer.get("pagination_key")
             if not key:
                 return out
-            params["pagination_key"] = str(key)
+            key = str(key)
+            if key in seen:
+                raise SourceError(0, f"J-Quants pagination_key at {path} repeated ({key[:80]}); "
+                                     "the result is incomplete")
+            seen.add(key)
+            params["pagination_key"] = key
 
 
 class JQuantsSource(_Archive):
@@ -188,11 +211,13 @@ class JQuantsSource(_Archive):
     def instrument(self, ticker: str, resolve_exchange: bool = True) -> Instrument:
         """A listing's record from the issue master (one request): its English name (its Japanese one
         when there is no other), the exchange, and J-Quants' row as the details; no listing date
-        (J-Quants gives none). An issue not listed today is an error (404), not a record."""
+        (J-Quants gives none). The row's code, spaces off and in capitals, must be the issue asked
+        for. Another issue's row, or none, is a missing issue (404), not that company's record
+        under the ticker asked for."""
         self._need_key()
         code = self._code(ticker)
         rows = self.client.rows(MASTER, {"code": code})
-        row = next((r for r in rows if str(r.get("Code") or "").strip().upper() == code), rows[0] if rows else None)
+        row = next((r for r in rows if str(r.get("Code") or "").strip().upper() == code), None)
         if row is None:
             raise SourceError(404, f"J-Quants lists no issue {code} ({ticker}) today")
         name = (row.get("CoNameEn") or row.get("CoName") or "").strip() or None

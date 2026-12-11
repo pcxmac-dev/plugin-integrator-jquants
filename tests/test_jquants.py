@@ -21,8 +21,8 @@ from liminal_libs.symbols import resolve
 
 import plugin_integrator_jquants as jquants
 from plugin_integrator_jquants import PER_DAY, PER_RUN, TIER, plan_found, plan_of, probes
-from plugin_integrator_jquants.client import (API, BARS, MASTER, TSE, JQuantsClient, JQuantsSource, jquants_code, read_bars,
-                                           stored_ticker)
+from plugin_integrator_jquants.client import (API, BARS, MASTER, MAX_PAGES, MAX_ROWS, TSE, JQuantsClient,
+                                           JQuantsSource, jquants_code, read_bars, stored_ticker)
 
 from .conftest import FakeResponse, FakeSession
 
@@ -297,3 +297,76 @@ def test_it_is_a_class_on_plugin_api_2_2():
     assert p.delays == {"jquants-free": {"stock": Delay("eod", timedelta(weeks=12))}, "jquants-light": {"stock": Delay("eod")},
                         "jquants-standard": {"stock": Delay("eod")}, "jquants-premium": {"stock": Delay("eod")}}
     assert all(p.delays[tier] == freshness.PLAN_DELAYS[tier] for tier in p.delays)
+
+
+class _Pages:
+    """A stand-in session that never runs out. `page` is one body, or a function of the call count
+    (1 for the first): a repeated full page, or a cursor that keeps changing."""
+
+    def __init__(self, page):
+        self.page = page
+        self.calls: list[tuple] = []
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.calls.append((url, params, headers))
+        body = self.page(len(self.calls)) if callable(self.page) else self.page
+        return FakeResponse(200, body)
+
+
+def _client(session, budget):
+    return JQuantsClient(API, headers={"x-api-key": "K"}, session=session, sleep=lambda s: None, request_budget=budget)
+
+
+def test_a_repeated_page_stops_and_distinct_pages_keep_the_row_ceiling():
+    """cx-integrators-12: a full page whose pagination_key does not advance ends after a bounded
+    number of calls, short of the request budget. A finite run of new keys returns. Distinct pages
+    that pass MAX_ROWS are refused, and a cursor that never repeats stops at MAX_PAGES."""
+    stuck = {"data": [_row("2021-09-24", 100.0)], "pagination_key": "again"}
+    session = _Pages(stuck)
+    client = _client(session, MAX_PAGES * 3)
+    src = JQuantsSource(client, has_key=True)
+    with pytest.raises(SourceError, match="incomplete") as caught:
+        next(src.bar_pages("7203.T", date(2021, 9, 1), date(2021, 9, 30), "day"))
+    assert "pagination_key" in str(caught.value) and caught.value.status == 0
+    assert len(session.calls) == 2 < MAX_PAGES  # the page, then the same key; not the request budget
+    assert client.requests_made == 2 < client.request_budget
+    assert session.calls[0][1].get("pagination_key") is None and session.calls[1][1]["pagination_key"] == "again"
+
+    page1 = {"data": [_row("2021-09-24", 100.0)], "pagination_key": "p2"}
+    page2 = {"data": [_row("2021-09-28", 110.0)], "pagination_key": "p3"}
+    page3 = {"data": [_row("2021-09-29", 120.0)]}
+    src, session = _source([FakeResponse(200, page1), FakeResponse(200, page2), FakeResponse(200, page3)])
+    got = src.client.rows(BARS, {"code": "72030", "from": "2021-09-01", "to": "2021-09-30"})
+    assert [r["Date"] for r in got] == ["2021-09-24", "2021-09-28", "2021-09-29"]
+    assert [c[1].get("pagination_key") for c in session.calls] == [None, "p2", "p3"]
+
+    n = MAX_ROWS // 2 + 1  # one page is under the ceiling; the next distinct page passes it
+    fat = [FakeResponse(200, {"data": [{"Date": "2021-09-24", "Code": "72030"}] * n, "pagination_key": key})
+           for key in ("a", "b", "c")]
+    session = FakeSession(fat)
+    client = _client(session, MAX_PAGES * 3)
+    with pytest.raises(SourceError, match="incomplete") as caught:
+        client.rows(BARS, {"code": "72030"})
+    assert str(MAX_ROWS) in str(caught.value) and len(session.calls) == 2 < MAX_PAGES
+    assert client.requests_made == 2 < client.request_budget
+
+    session = _Pages(lambda k: {"data": [_row("2021-09-24", 100.0)], "pagination_key": f"k{k}"})
+    client = _client(session, MAX_PAGES * 3)
+    with pytest.raises(SourceError, match="incomplete") as caught:
+        client.rows(BARS, {"code": "72030"})
+    assert str(MAX_PAGES) in str(caught.value) and len(session.calls) == MAX_PAGES
+    assert client.requests_made == MAX_PAGES < client.request_budget
+
+
+def test_another_issuers_master_row_is_not_this_listing():
+    """cx-integrators-14: a master page of a different issue is a missing listing. The matching
+    code, when it is the second row, is the name that is kept."""
+    other = MASTER_ROWS[1]  # 13060, not the 72030 the ticker asks for
+    src, _ = _source([FakeResponse(200, {"data": [other]})])
+    with pytest.raises(SourceError, match="lists no issue 72030") as caught:
+        src.instrument("7203.T")
+    assert caught.value.status == 404
+    match = MASTER_ROWS[0]
+    src, _ = _source([FakeResponse(200, {"data": [other, match]})])
+    inst = src.instrument("7203.T")
+    assert inst.name == "TOYOTA MOTOR CORPORATION" and inst.ticker == "7203.T" and inst.details is match
